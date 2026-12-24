@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parents[1]
 TOOL = TOOLS / "relinker_seed_manifest.py"
@@ -84,6 +85,84 @@ class SeedManifestTests(unittest.TestCase):
             self.assertEqual(result.stdout, "")
             self.assertNotIn("Traceback", result.stderr)
             self.assertIn("not a regular file", result.stderr)
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "seed.bin").write_bytes(bytes([1]))
+            cases = [("success", [sys.executable, str(TOOL), directory], 0),
+                     ("usage error", [sys.executable, str(TOOL), str(root / "missing")], 2)]
+            for name, command, status in cases:
+                with self.subTest(command=name):
+                    plain = subprocess.run(command, capture_output=True, timeout=60)
+                    self.assertEqual(plain.returncode, status, plain.stderr)
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        result = subprocess.run(command, stdout=write_fd, stderr=subprocess.PIPE, timeout=60)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(result.returncode, plain.returncode, result.stderr)
+                    self.assertEqual(result.stderr, plain.stderr)
+                    self.assertNotIn(b"Traceback", result.stderr)
+
+
+class WriteStdoutTests(unittest.TestCase):
+    def load_module(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('relinker_seed_manifest', TOOL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        module = self.load_module()
+        original = module.sys.stdout
+        try:
+            module.sys.stdout = None
+            module.write_stdout("output")
+        finally:
+            module.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        module = self.load_module()
+        original = module.sys.stdout
+        try:
+            broken = BrokenPipe()
+            module.sys.stdout = broken
+            with patch.object(module.os, "open", side_effect=OSError(24, "too many open files")):
+                module.write_stdout("output")
+            self.assertIsNot(module.sys.stdout, broken)
+            module.sys.stdout.flush()
+        finally:
+            module.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        module = self.load_module()
+        original = module.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            module.sys.stdout = broken
+            with patch.object(module.os, "open", return_value=devnull), \
+                    patch.object(module.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                module.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(module.sys.stdout, broken)
+            module.sys.stdout.flush()
+        finally:
+            module.sys.stdout = original
 
 
 class DescribeRefusalTests(unittest.TestCase):
